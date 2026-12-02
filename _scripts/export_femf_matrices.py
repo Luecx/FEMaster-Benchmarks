@@ -95,6 +95,10 @@ def main() -> int:
     p.add_argument("--root", type=Path, required=True, help="FEMaster-Benchmarks checkout")
     p.add_argument("--out", type=Path, required=True, help="Separate output directory")
     p.add_argument("--threads", type=int, default=4)
+    p.add_argument("--scratch", type=Path, default=Path(tempfile.gettempdir()),
+                   help="Temporary working filesystem (default: system temp directory)")
+    p.add_argument("--retry-failed", action="store_true",
+                   help="Archive incomplete/failed outputs and retry them; preserve PASS cases")
     p.add_argument("--case", action="append", help="Export only this case; repeatable")
     args = p.parse_args()
     solver, root, output = (x.expanduser().resolve() for x in
@@ -122,6 +126,8 @@ def main() -> int:
         p.error("No benchmark cases found")
 
     output.mkdir(parents=True, exist_ok=True)
+    scratch = args.scratch.expanduser().resolve()
+    scratch.mkdir(parents=True, exist_ok=True)
     env = os.environ.copy()
     for var in ("OMP_NUM_THREADS", "MKL_NUM_THREADS", "OPENBLAS_NUM_THREADS"):
         env[var] = str(args.threads)
@@ -129,15 +135,26 @@ def main() -> int:
     for case in cases:
         dest = output / case.name
         if dest.exists():
-            print(f"SKIP {case.name}: output directory already exists", flush=True)
-            continue
+            try:
+                status = json.loads((dest / "manifest.json").read_text()).get("status")
+            except (OSError, ValueError):
+                status = None
+            if not args.retry_failed or status == "PASS":
+                print(f"SKIP {case.name}: existing output ({status})", flush=True)
+                continue
+            archive = output / "_failed"
+            archive.mkdir(exist_ok=True)
+            # Unique archive directory, preserving old logs and any partial files.
+            backup = Path(tempfile.mkdtemp(prefix=case.name + "-", dir=archive))
+            dest.rename(backup / case.name)
+            print(f"RETRY {case.name}: archived previous output in {backup}", flush=True)
         dest.mkdir()
         record = {"case": case.name, "solver": str(solver), "steps": [],
                   "operators": [], "status": "FAILED"}
         print(f"========== {case.name} ==========", flush=True)
         try:
             # One copy at a time; even large original Git LFS decks stay untouched.
-            with tempfile.TemporaryDirectory(prefix="femf-export-", dir=output) as temp:
+            with tempfile.TemporaryDirectory(prefix="femf-export-", dir=scratch) as temp:
                 work = Path(temp) / case.name
                 shutil.copytree(case, work, ignore=shutil.ignore_patterns(
                     *GENERATED, PREFIX + "*", ".git"))
